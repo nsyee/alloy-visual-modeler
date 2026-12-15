@@ -1,8 +1,8 @@
 {
-  "runtime": "typescript",
-  "platformVersion": 28,
   "entry": "client/dist/index.html",
+  "managedCronJobs": [],
   "name": "Alloy ビジュアルモデラー",
-  "slug": "alloy-biziyuarumodera",
-  "managedCronJobs": []
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "alloy-biziyuarumodera"
 }

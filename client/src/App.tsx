@@ -1,21 +1,29 @@
 import { useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { SafeAreaTopScrim } from "@hatch/space-sdk/client";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import { api } from "./api";
+import type { Actions } from "../../server/src/actions";
 import {
 ANY_FIELD,
 CONSTRAINT_LABELS,
 FIELD_NAME_SUGGESTIONS,
+MULTI_FIELD_TYPES,
 SIG_COLORS,
 SIG_NAME_SUGGESTIONS,
 TEMPLATES,
+allConstraintFieldIds,
 applicableConstraints,
 atomHomeSig,
 blankModel,
+buildRebalanceV2Model,
+constraintDescription,
+constraintShapeValid,
 findInstance,
 generateAlloy,
 uid,
 type Constraint,
+type ConstraintKind,
 type ConstraintType,
 type Field,
 type Instance,
@@ -23,6 +31,8 @@ type Model,
 type Mult,
 type Sig,
 } from "./alloy";
+
+const FIELDS = actionFields<typeof Actions>();
 
 type Tab = "model" | "constraints" | "code" | "run";
 
@@ -61,6 +71,16 @@ function Canvas({
   const drag = useRef<{ id: string; dx: number; dy: number } | null>(null);
 
   const pos = (s: Sig) => ({ x: s.x, y: s.y });
+
+  // Parallel edges between the same pair (e.g. under/over/onTarget) get
+  // staggered curves so they don't draw on top of each other.
+  const parallelOffset = (f: Field): number => {
+    const group = model.fields.filter(
+      (x) => x.ownerId === f.ownerId && x.targetId === f.targetId,
+    );
+    const idx = group.findIndex((x) => x.id === f.id);
+    return (idx - (group.length - 1) / 2) * 7;
+  };
 
   const handlePointer = (e: React.PointerEvent, sig: Sig) => {
     const el = ref.current;
@@ -166,7 +186,7 @@ function Canvas({
             );
           }
           const mx = (a.x + b.x) / 2;
-          const my = (a.y + b.y) / 2 - 4;
+          const my = (a.y + b.y) / 2 - 4 + parallelOffset(f);
           return (
             <g key={f.id}>
               <path
@@ -191,7 +211,7 @@ function Canvas({
             className="pointer-events-none absolute rounded bg-[var(--surface)] px-1 font-mono text-[10px] text-[var(--dim)]"
             style={{
               left: `${(o.x + t.x) / 2}%`,
-              top: `${(o.y + t.y) / 2 - 6}%`,
+              top: `${(o.y + t.y) / 2 - 6 + parallelOffset(f) / 2}%`,
               transform: "translate(-50%,-50%)",
             }}
           >
@@ -273,7 +293,7 @@ function Chips<T extends string>({
             onClick={() => onChange(o.value)}
             className={`min-h-[36px] rounded-full border px-3 py-1.5 font-mono text-sm ${
               value === o.value
-                ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
                 : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
             }`}
           >
@@ -374,7 +394,7 @@ function InstanceGraph({
                 x={p.x}
                 y={p.y + 3}
                 textAnchor="middle"
-                fontSize="8.5"
+                fontSize={atom.length > 8 ? 6.8 : 8.5}
                 fill="#fff"
                 fontFamily="ui-monospace, monospace"
               >
@@ -415,29 +435,52 @@ function InstanceGraph({
 
 export function App() {
   const queryClient = useQueryClient();
-  const [model, setModel] = useState<Model>(() => blankModel());
-  const [tab, setTab] = useState<Tab>("model");
+  // Open on the rebalance v2 model with run Unfunded + both premise assert
+  // checks already executed, so the comparison (no counterexample under
+  // either premise; the v1 counterexample state itself) is visible
+  // immediately. The v1 model and other templates stay one tap away.
+  const [boot] = useState(() => {
+    const m = buildRebalanceV2Model();
+    return {
+      model: m,
+      run: findInstance(m, "run", 1),
+      checks: m.constraints
+        .filter((c) => c.kind === "assert")
+        .map((c) => ({
+          constraint: c,
+          counterexample: findInstance(m, { counterexampleFor: c.id }, 1),
+        })),
+    };
+  });
+  const [model, setModel] = useState<Model>(boot.model);
+  const [tab, setTab] = useState<Tab>("run");
   const [selectedSigId, setSelectedSigId] = useState<string | null>(
     () => null,
   );
   const [selectedFieldId, setSelectedFieldId] = useState<string | null>(null);
-  const [modelName, setModelName] = useState("マイ・モデル");
+  const [modelName, setModelName] = useState("リバランス注文生成 v2");
   const [savedId, setSavedId] = useState<number | null>(null);
   const [panel, setPanel] = useState<"none" | "library" | "templates">("none");
   const [seed, setSeed] = useState(1);
   const [runResult, setRunResult] = useState<{
     status: "idle" | "sat" | "unsat";
     instance: Instance | null;
-  }>({ status: "idle", instance: null });
+  }>(
+    boot.run
+      ? { status: "sat", instance: boot.run }
+      : { status: "unsat", instance: null },
+  );
   const [checkResults, setCheckResults] = useState<
     { constraint: Constraint; counterexample: Instance | null }[] | null
-  >(null);
+  >(boot.checks);
   const [notice, setNotice] = useState<string | null>(null);
   const [newConstraintFieldId, setNewConstraintFieldId] = useState<string>("");
   const [newConstraintType, setNewConstraintType] =
     useState<ConstraintType>("noSelf");
-  const [newConstraintKind, setNewConstraintKind] = useState<"fact" | "assert">(
-    "fact",
+  const [newConstraintKind, setNewConstraintKind] =
+    useState<ConstraintKind>("fact");
+  const [newConstraintExtraIds, setNewConstraintExtraIds] = useState<string[]>(
+    [],
   );
 
   const saved = useQuery({
@@ -457,7 +500,7 @@ export function App() {
       setNotice("保存しました");
       void queryClient.invalidateQueries({ queryKey: ["models"] });
     },
-    onError: () => setNotice("保存に失敗しました"),
+    onError: (error) => setNotice(`保存に失敗しました: ${error.message}`),
   });
 
   const deleteMutation = useMutation({
@@ -477,6 +520,8 @@ export function App() {
   const selectedField =
     model.fields.find((f) => f.id === selectedFieldId) ?? null;
   const asserts = model.constraints.filter((c) => c.kind === "assert");
+  const predName =
+    model.constraints.find((c) => c.kind === "pred" && c.name)?.name ?? null;
 
   // ----- model mutations (local) -----
   const touch = (m: Model) => {
@@ -522,7 +567,9 @@ export function App() {
         .filter((s) => s.id !== id)
         .map((s) => (s.extendsId === id ? { ...s, extendsId: null } : s)),
       fields: model.fields.filter((f) => !fieldIds.has(f.id)),
-      constraints: model.constraints.filter((c) => !fieldIds.has(c.fieldId)),
+      constraints: model.constraints.filter(
+        (c) => !allConstraintFieldIds(c).some((id) => fieldIds.has(id)),
+      ),
     });
     setSelectedSigId(null);
     setSelectedFieldId(null);
@@ -549,15 +596,18 @@ export function App() {
   };
 
   const updateField = (id: string, patch: Partial<Field>) => {
+    const fields = model.fields.map((f) =>
+      f.id === id ? { ...f, ...patch } : f,
+    );
     touch({
       ...model,
-      fields: model.fields.map((f) => (f.id === id ? { ...f, ...patch } : f)),
-      // drop constraints that no longer apply to this field's shape
-      constraints: model.constraints.filter((c) => {
-        if (c.fieldId !== id) return true;
-        const nf = { ...model.fields.find((x) => x.id === id), ...patch } as Field;
-        return applicableConstraints(nf).includes(c.type);
-      }),
+      fields,
+      // drop constraints (or premises) that no longer fit the fields' shape
+      constraints: model.constraints.filter(
+        (c) =>
+          !allConstraintFieldIds(c).includes(id) ||
+          constraintShapeValid(c, fields),
+      ),
     });
   };
 
@@ -565,7 +615,9 @@ export function App() {
     touch({
       ...model,
       fields: model.fields.filter((f) => f.id !== id),
-      constraints: model.constraints.filter((c) => c.fieldId !== id),
+      constraints: model.constraints.filter(
+        (c) => !allConstraintFieldIds(c).includes(id),
+      ),
     });
     setSelectedFieldId(null);
   };
@@ -574,14 +626,29 @@ export function App() {
     const fieldId = newConstraintFieldId || model.fields[0]?.id || "";
     const f = model.fields.find((x) => x.id === fieldId);
     if (!f) return;
-    const type = applicableConstraints(f).includes(newConstraintType)
+    const applicable = applicableConstraints(f, model.fields);
+    const type = applicable.includes(newConstraintType)
       ? newConstraintType
-      : (applicableConstraints(f)[0] ?? "noTuples");
+      : (applicable[0] ?? "noTuples");
+    let fieldIds = [fieldId];
+    if (MULTI_FIELD_TYPES.includes(type)) {
+      const extras = newConstraintExtraIds.filter((id) => {
+        const x = model.fields.find((y) => y.id === id);
+        if (!x || x.id === fieldId || x.ownerId !== f.ownerId) return false;
+        return type === "impliesSome" || x.targetId === f.targetId;
+      });
+      if (extras.length === 0) {
+        setNotice("相手のフィールドを1つ以上選んでください");
+        return;
+      }
+      fieldIds = [fieldId, ...(type === "disjoint" ? extras.slice(0, 1) : extras)];
+    }
     const c: Constraint = {
       id: uid(),
       kind: newConstraintKind,
       type,
       fieldId,
+      fieldIds,
     };
     touch({ ...model, constraints: [...model.constraints, c] });
     setNotice("制約を追加しました");
@@ -654,6 +721,23 @@ export function App() {
   const activeConstraintField =
     constraintFieldOptions.find((f) => f.id === newConstraintFieldId) ??
     constraintFieldOptions[0];
+  const activeConstraintTypes = activeConstraintField
+    ? applicableConstraints(activeConstraintField, model.fields)
+    : [];
+  const activeConstraintType = activeConstraintTypes.includes(
+    newConstraintType,
+  )
+    ? newConstraintType
+    : (activeConstraintTypes[0] ?? "noTuples");
+  const extraFieldCandidates = activeConstraintField
+    ? model.fields.filter(
+        (x) =>
+          x.id !== activeConstraintField.id &&
+          x.ownerId === activeConstraintField.ownerId &&
+          (activeConstraintType === "impliesSome" ||
+            x.targetId === activeConstraintField.targetId),
+      )
+    : [];
 
   return (
     <div className="min-h-screen bg-[var(--bg)] pb-24">
@@ -665,6 +749,7 @@ export function App() {
             モデル名
           </label>
           <input
+            {...FIELDS.saveModel.name}
             id="model-name"
             value={modelName}
             onChange={(e) => setModelName(e.target.value)}
@@ -674,7 +759,7 @@ export function App() {
             type="button"
             onClick={() => saveMutation.mutate()}
             disabled={saveMutation.isPending}
-            className="min-h-[40px] shrink-0 rounded-lg bg-[var(--accent)] px-4 font-medium text-white disabled:opacity-50"
+            className="min-h-[40px] shrink-0 rounded-lg bg-[var(--accent)] px-4 font-medium text-[var(--on-accent)] disabled:opacity-50"
           >
             保存
           </button>
@@ -808,7 +893,7 @@ export function App() {
             <button
               type="button"
               onClick={addSig}
-              className="mt-2 min-h-[44px] w-full rounded-lg bg-[var(--accent)] font-medium text-white"
+              className="mt-2 min-h-[44px] w-full rounded-lg bg-[var(--accent)] font-medium text-[var(--on-accent)]"
             >
               ＋ sig を追加
             </button>
@@ -868,7 +953,7 @@ export function App() {
                     }
                     className={`min-h-[36px] rounded-full border px-3 text-sm ${
                       selectedSig.abstract
-                        ? "border-[var(--accent)] bg-[var(--accent)] text-white"
+                        ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
                         : "border-[var(--border)] text-[var(--text)]"
                     }`}
                   >
@@ -1003,7 +1088,8 @@ export function App() {
           <section aria-label="制約" className="mt-4 space-y-4">
             <p className="text-sm text-[var(--dim)]">
               制約はテンプレートから選ぶだけです。<strong className="text-[var(--text)]">fact</strong> は常に成り立つ条件、
-              <strong className="text-[var(--text)]"> assert</strong> は「本当にそうなる？」をチェックで反例探しする主張です。
+              <strong className="text-[var(--text)]"> assert</strong> は「本当にそうなる？」をチェックで反例探しする主張、
+              <strong className="text-[var(--text)]"> pred</strong> は run で見たい状態の条件です（assert は run では強制されません）。
             </p>
             {model.constraints.length === 0 && (
               <p className="rounded-xl border border-dashed border-[var(--border)] p-4 text-center text-sm text-[var(--dim)]">
@@ -1012,24 +1098,32 @@ export function App() {
             )}
             <ul className="space-y-2">
               {model.constraints.map((c) => {
-                const f = model.fields.find((x) => x.id === c.fieldId);
                 return (
                   <li
                     key={c.id}
-                    className="flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3"
+                    className="flex flex-wrap items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3"
                   >
                     <span
                       className={`shrink-0 rounded px-2 py-0.5 font-mono text-xs ${
                         c.kind === "fact"
-                          ? "bg-[var(--accent)] text-white"
-                          : "bg-amber-600 text-white"
+                          ? "bg-[var(--accent)] text-[var(--on-accent)]"
+                          : c.kind === "assert"
+                            ? "bg-amber-600 text-white"
+                            : "bg-sky-700 text-white"
                       }`}
                     >
                       {c.kind}
+                      {c.name ? ` ${c.name}` : ""}
                     </span>
-                    <span className="min-w-0 flex-1 text-sm text-[var(--text)]">
-                      {f ? fieldLabel(model, f) : "（削除済みフィールド）"}
-                      <span className="block font-medium">{CONSTRAINT_LABELS[c.type]}</span>
+                    <span className="min-w-[210px] flex-1 text-sm text-[var(--text)]">
+                      <span className="block font-medium">
+                        {constraintDescription(model, c)}
+                      </span>
+                      <span className="block text-xs text-[var(--dim)]">
+                        {c.hypothesis
+                          ? "前提付き assert：反例探しでは前提を満たす状態だけを調べます"
+                          : CONSTRAINT_LABELS[c.type]}
+                      </span>
                     </span>
                     <button
                       type="button"
@@ -1063,24 +1157,64 @@ export function App() {
                 />
                 <Chips
                   label="制約の種類"
-                  options={applicableConstraints(activeConstraintField).map(
-                    (t) => ({ value: t, label: CONSTRAINT_LABELS[t] }),
-                  )}
-                  value={
-                    applicableConstraints(activeConstraintField).includes(
-                      newConstraintType,
-                    )
-                      ? newConstraintType
-                      : (applicableConstraints(activeConstraintField)[0] ??
-                        "noTuples")
-                  }
+                  options={activeConstraintTypes.map((t) => ({
+                    value: t,
+                    label: CONSTRAINT_LABELS[t],
+                  }))}
+                  value={activeConstraintType}
                   onChange={(v) => setNewConstraintType(v)}
                 />
+                {MULTI_FIELD_TYPES.includes(activeConstraintType) && (
+                  <div>
+                    <p className="mb-1.5 text-xs font-medium text-[var(--dim)]">
+                      相手のフィールド（タップで選択
+                      {activeConstraintType === "disjoint"
+                        ? "、1つ"
+                        : "、複数可"}
+                      ）
+                    </p>
+                    <div
+                      className="flex flex-wrap gap-1.5"
+                      role="group"
+                      aria-label="相手のフィールド"
+                    >
+                      {extraFieldCandidates.map((x) => {
+                        const selected = newConstraintExtraIds.includes(x.id);
+                        return (
+                          <button
+                            key={x.id}
+                            type="button"
+                            aria-pressed={selected}
+                            onClick={() =>
+                              setNewConstraintExtraIds(
+                                selected
+                                  ? newConstraintExtraIds.filter(
+                                      (id) => id !== x.id,
+                                    )
+                                  : activeConstraintType === "disjoint"
+                                    ? [x.id]
+                                    : [...newConstraintExtraIds, x.id],
+                              )
+                            }
+                            className={`min-h-[36px] rounded-full border px-3 py-1.5 font-mono text-sm ${
+                              selected
+                                ? "border-[var(--accent)] bg-[var(--accent)] text-[var(--on-accent)]"
+                                : "border-[var(--border)] bg-[var(--surface)] text-[var(--text)]"
+                            }`}
+                          >
+                            {fieldLabel(model, x)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
                 <Chips
-                  label="fact / assert"
+                  label="fact / assert / pred"
                   options={[
                     { value: "fact" as const, label: "fact（常に成立）" },
                     { value: "assert" as const, label: "assert（検証する主張）" },
+                    { value: "pred" as const, label: "pred（runの条件）" },
                   ]}
                   value={newConstraintKind}
                   onChange={(v) => setNewConstraintKind(v)}
@@ -1088,7 +1222,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={addConstraint}
-                  className="min-h-[44px] w-full rounded-lg bg-[var(--accent)] font-medium text-white"
+                  className="min-h-[44px] w-full rounded-lg bg-[var(--accent)] font-medium text-[var(--on-accent)]"
                 >
                   この制約を追加
                 </button>
@@ -1119,7 +1253,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => void copyCode()}
-                className="min-h-[44px] flex-1 rounded-lg bg-[var(--accent)] font-medium text-white"
+                className="min-h-[44px] flex-1 rounded-lg bg-[var(--accent)] font-medium text-[var(--on-accent)]"
               >
                 コードをコピー
               </button>
@@ -1153,6 +1287,8 @@ export function App() {
                 内蔵の<strong>簡易ソルバー</strong>（小さい範囲の全探索）でインスタンスを探します。
                 本物の Alloy Analyzer（Kodkod）ではないため、大きなモデルや高度な式は扱えません。
                 本格的な解析は「コード」タブの .als を公式ツールで実行してください。
+                スコープ N は Alloy の <span className="font-mono">for N</span> と同じく
+                「各 sig 最大 N 個まで」で、0個の sig も探索対象です。
               </p>
               <div className="mt-3 flex items-center gap-3">
                 <span className="text-sm font-medium text-[var(--text)]">
@@ -1186,9 +1322,9 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => runSearch(seed)}
-                  className="min-h-[48px] flex-1 rounded-lg bg-[var(--accent)] text-base font-bold text-white"
+                  className="min-h-[48px] flex-1 rounded-lg bg-[var(--accent)] text-base font-bold text-[var(--on-accent)]"
                 >
-                  ▶ 実行（run）
+                  ▶ 実行（run{predName ? ` ${predName}` : ""}）
                 </button>
                 <button
                   type="button"
@@ -1213,6 +1349,7 @@ export function App() {
             {runResult.status === "sat" && runResult.instance && (
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
                 <p className="mb-2 font-bold text-[var(--accent)]">
+                  {predName ? `run ${predName}：` : ""}
                   インスタンスが見つかりました（SAT）
                 </p>
                 <InstanceGraph model={model} instance={runResult.instance} />
@@ -1232,20 +1369,36 @@ export function App() {
             {checkResults && (
               <div className="space-y-3">
                 {checkResults.map(({ constraint: c, counterexample }) => {
-                  const f = model.fields.find((x) => x.id === c.fieldId);
+                  const emptyFields = counterexample
+                    ? model.fields.filter(
+                        (f) =>
+                          (counterexample.tuples.get(f.id) ?? []).length === 0,
+                      )
+                    : [];
+                  const nonEmptyFields = counterexample
+                    ? model.fields.filter(
+                        (f) =>
+                          (counterexample.tuples.get(f.id) ?? []).length > 0,
+                      )
+                    : [];
                   return (
                     <div
                       key={c.id}
                       className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
                     >
                       <p className="text-sm font-medium text-[var(--text)]">
-                        assert: {f ? fieldLabel(model, f) : ""} —{" "}
-                        {CONSTRAINT_LABELS[c.type]}
+                        check {c.name ?? "assert"}：{constraintDescription(model, c)}
                       </p>
                       {counterexample ? (
                         <>
                           <p className="mt-1 font-bold text-amber-700 dark:text-amber-400">
                             反例が見つかりました — この主張は成り立ちません
+                          </p>
+                          <p className="mt-1 text-sm text-[var(--dim)]">
+                            空でない関係:{" "}
+                            {nonEmptyFields.map((f) => f.name).join(", ") || "なし"}
+                            ／ 空の関係:{" "}
+                            {emptyFields.map((f) => f.name).join(", ") || "なし"}
                           </p>
                           <InstanceGraph model={model} instance={counterexample} />
                         </>
