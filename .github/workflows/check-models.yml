@@ -1,0 +1,22 @@
+name: check-models
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check-models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.10
+      # No `bun install`: scripts/check-models.ts only imports
+      # client/src/alloy.ts, which has no imports of its own, and
+      # package.json references a local file: dependency that does
+      # not exist on a GitHub runner.
+      - run: bun scripts/check-models.ts
