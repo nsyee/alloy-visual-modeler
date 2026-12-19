@@ -5,8 +5,10 @@
 // `for N`, a sig may have anywhere from 0 to N atoms (subject to its
 // multiplicity), so the search ranges over atom counts as well as relations.
 // Constraints are mostly single-field; multi-field templates (disjointness,
-// union-covers, fundedness-style implications) join their fields into one
-// component that is searched jointly, while unrelated fields stay independent.
+// union-covers, fundedness-style implications, intersection / set-difference
+// overlap) join their fields into one component that is searched jointly,
+// while unrelated fields stay independent. A named assert may consist of
+// several constraint formulas; its counterexample violates at least one.
 
 export type Mult = "set" | "one" | "lone" | "some";
 
@@ -42,7 +44,10 @@ export type ConstraintType =
   | "someTuples" // the relation is non-empty somewhere (some Owner.field)
   | "disjoint" // two fields never share a target (no O.a & O.b)
   | "unionCovers" // the union of fields is the whole target sig (O.a + O.b = T)
-  | "impliesSome"; // if the first field is non-empty, another one is too
+  | "impliesSome" // if the first field is non-empty, another one is too
+  | "intersects" // two fields share a target (some O.a & O.b)
+  | "subtractedDisjoint"; // what remains after subtracting b never overlaps b
+// (no (O.a - O.b) & O.b) — e.g. orders generated net of pending orders
 
 export type ConstraintKind = "fact" | "assert" | "pred";
 
@@ -106,6 +111,8 @@ export const MULTI_FIELD_TYPES: ConstraintType[] = [
   "disjoint",
   "unionCovers",
   "impliesSome",
+  "intersects",
+  "subtractedDisjoint",
 ];
 
 export interface Model {
@@ -129,6 +136,8 @@ export const CONSTRAINT_LABELS: Record<ConstraintType, string> = {
   disjoint: "2つの関係が重ならない",
   unionCovers: "関係の和集合が対象全体を覆う",
   impliesSome: "空でないなら、他のどれかも空でない",
+  intersects: "2つの関係に共通要素がある",
+  subtractedDisjoint: "差し引いた残りが相手と重ならない",
 };
 
 export const SELF_ONLY: ConstraintType[] = [
@@ -162,7 +171,7 @@ export function applicableConstraints(
   );
   if (siblings.length > 0) base.push("impliesSome");
   if (siblings.some((x) => x.targetId === f.targetId)) {
-    base.push("disjoint", "unionCovers");
+    base.push("disjoint", "unionCovers", "intersects", "subtractedDisjoint");
   }
   return base;
 }
@@ -179,7 +188,12 @@ export function constraintShapeValid(c: Constraint, fields: Field[]): boolean {
     const primary = referenced[0];
     if (!primary || referenced.length !== ids.length) return false;
     if (!applicableConstraints(primary, fields).includes(type)) return false;
-    if (type === "disjoint" || type === "unionCovers") {
+    if (
+      type === "disjoint" ||
+      type === "unionCovers" ||
+      type === "intersects" ||
+      type === "subtractedDisjoint"
+    ) {
       return referenced.every(
         (x) => x.ownerId === primary.ownerId && x.targetId === primary.targetId,
       );
@@ -229,6 +243,14 @@ export function constraintDescription(model: Model, c: Constraint): string {
     }
     case "impliesSome":
       return `${ref(first)} が空でなければ、${rest.map(ref).join(" か ")} も空でない`;
+    case "intersects":
+      return `${fields.map(ref).join(" と ")} に共通要素がある`;
+    case "subtractedDisjoint": {
+      const second = rest[0];
+      return second
+        ? `(${ref(first)} - ${ref(second)}) と ${ref(second)} は重ならない`
+        : `${ref(first)} は重ならない`;
+    }
     case "someTuples":
       return `${ref(first)} は空でない`;
     default: {
@@ -452,6 +474,24 @@ export function checkAnyConstraint(
     case "impliesSome":
       if (!relNonEmpty(rels.get(first.id))) return true;
       return rest.some((f) => relNonEmpty(rels.get(f.id)));
+    case "intersects": {
+      const firstTargets = relTargetUnion(rels.get(first.id));
+      return rest.some((f) =>
+        [...relTargetUnion(rels.get(f.id))].some((t) => firstTargets.has(t)),
+      );
+    }
+    case "subtractedDisjoint": {
+      // Evaluate the set expression as written: (a - b) & b. This is empty
+      // by construction — which is exactly why generating orders net of
+      // pending ones cannot duplicate them.
+      const second = rest[0];
+      if (!second) return true;
+      const b = relTargetUnion(rels.get(second.id));
+      const remaining = [...relTargetUnion(rels.get(first.id))].filter(
+        (t) => !b.has(t),
+      );
+      return remaining.every((t) => !b.has(t));
+    }
     default:
       return checkConstraint(
         c.type,
@@ -498,6 +538,8 @@ export interface FieldProblem {
   field: Field;
   mustHold: ConstraintType[]; // facts (+ assert when running)
   mustViolate: ConstraintType | null; // for counterexample search
+  /** Field appears in an assert but not in this search: keep it sparse. */
+  preferSparse?: boolean;
 }
 
 function searchRelation(
@@ -580,7 +622,16 @@ function searchRelation(
     }
     const src = orderedSources[idx];
     if (src === undefined) return null;
-    const opts = shuffle(options, seed + idx * 131);
+    // A field no relevant constraint mentions (e.g. pendingSell while
+    // checking the buy side) gets its sparsest relation instead of a
+    // random one, keeping counterexamples in minimal form.
+    const unconstrained =
+      problem.preferSparse === true &&
+      problem.mustHold.length === 0 &&
+      problem.mustViolate === null;
+    const opts = unconstrained
+      ? shuffle(options, seed + idx * 131).sort((a, b) => a.length - b.length)
+      : shuffle(options, seed + idx * 131);
     for (const opt of opts) {
       rel.set(src, new Set(opt));
       const nextAssigned = [...assigned, src];
@@ -678,7 +729,13 @@ function searchJoint(
     const rel = rels.get(v.field.id);
     if (!rel) return null;
     const key = `${v.field.id}|${v.source}`;
-    for (const opt of shuffle(v.options, seed + idx * 131)) {
+    // Prefer sparser relations (shuffle within each size for variety), so
+    // counterexamples come out in minimal form — e.g. one underweight asset
+    // with its pending buy, and nothing else.
+    const ordered = shuffle(v.options, seed + idx * 131).sort(
+      (a, b) => a.length - b.length,
+    );
+    for (const opt of ordered) {
       rel.set(v.source, new Set(opt));
       assigned.add(key);
       if (partialOk()) {
@@ -801,6 +858,11 @@ function solveWithCounts(
           field: onlyField,
           mustHold: holdHere.map((c) => c.type),
           mustViolate: violateHere?.type ?? null,
+          preferSparse: model.constraints.some(
+            (c) =>
+              c.kind === "assert" &&
+              allConstraintFieldIds(c).includes(onlyField.id),
+          ),
         },
         sets.get(onlyField.ownerId) ?? [],
         sets.get(onlyField.targetId) ?? [],
@@ -833,31 +895,43 @@ function solveWithCounts(
 /**
  * Find an instance. "run" enforces facts plus pred constraints (asserts are
  * claims to check, not facts — exactly as in Alloy); counterexample search
- * enforces facts and violates the named assert. Both range over atom counts
- * 0..scope per sig.
+ * enforces facts and violates the named assert. A named assert may consist
+ * of several formulas (e.g. assert NaiveNoDuplicate { buy-side; sell-side });
+ * violating any one of them is a counterexample, and the search prefers the
+ * smallest atom counts overall, then the earliest formula. Both modes range
+ * over atom counts 0..scope per sig.
  */
 export function findInstance(
   model: Model,
   mode: "run" | { counterexampleFor: string },
   seed: number,
 ): Instance | null {
-  let mustHold: Constraint[];
-  let mustViolate: Constraint | null = null;
   if (mode === "run") {
-    mustHold = model.constraints.filter((c) => c.kind !== "assert");
-  } else {
-    mustHold = model.constraints.filter((c) => c.kind === "fact");
-    mustViolate =
-      model.constraints.find((c) => c.id === mode.counterexampleFor) ?? null;
-    if (!mustViolate) return null;
-    // `assert { Premise implies Conclusion }`: a counterexample must
-    // satisfy the premise and violate the conclusion.
-    const premise = hypothesisAsConstraint(mustViolate);
-    if (premise) mustHold = [...mustHold, premise];
+    const mustHold = model.constraints.filter((c) => c.kind !== "assert");
+    for (const counts of countCombinations(model, false)) {
+      const found = solveWithCounts(model, mustHold, null, counts, seed);
+      if (found) return found;
+    }
+    return null;
   }
-  for (const counts of countCombinations(model, mode !== "run")) {
-    const found = solveWithCounts(model, mustHold, mustViolate, counts, seed);
-    if (found) return found;
+  const target =
+    model.constraints.find((c) => c.id === mode.counterexampleFor) ?? null;
+  if (!target) return null;
+  const group = target.name
+    ? model.constraints.filter(
+        (c) => c.kind === "assert" && c.name === target.name,
+      )
+    : [target];
+  const facts = model.constraints.filter((c) => c.kind === "fact");
+  for (const counts of countCombinations(model, true)) {
+    for (const candidate of group) {
+      // `assert { Premise implies Conclusion }`: a counterexample must
+      // satisfy the premise and violate the conclusion.
+      const premise = hypothesisAsConstraint(candidate);
+      const mustHold = premise ? [...facts, premise] : facts;
+      const found = solveWithCounts(model, mustHold, candidate, counts, seed);
+      if (found) return found;
+    }
   }
   return null;
 }
@@ -925,6 +999,13 @@ function constraintToAlloy(c: Constraint, model: Model): string | null {
       return `(some ${fieldRef(model, f)}) implies (${rest
         .map((x) => `some ${fieldRef(model, x)}`)
         .join(" or ")})`;
+    case "intersects":
+      return `some ${fields.map((x) => fieldRef(model, x)).join(" & ")}`;
+    case "subtractedDisjoint": {
+      const second = rest[0];
+      if (!second) return null;
+      return `no (${fieldRef(model, f)} - ${fieldRef(model, second)}) & ${fieldRef(model, second)}`;
+    }
   }
 }
 
@@ -1070,11 +1151,14 @@ function sig(
   };
 }
 
-/** Shared skeleton of the rebalance models: sigs, fields, fact Partition. */
-function rebalanceSkeleton() {
-  const portfolio = sig("Portfolio", 28, 50, { mult: "one" });
-  const asset = sig("Asset", 74, 28);
-  const cashSig = sig("Cash", 74, 74);
+/**
+ * Shared base of the rebalance models: Portfolio/Asset, the under/over/
+ * onTarget classification fields, and fact Partition. v1/v2 add Cash on
+ * top (rebalanceSkeleton); v3 instead adds pending-order fields.
+ */
+function rebalanceBase(assetY = 28, portfolioX = 28, assetX = 74) {
+  const portfolio = sig("Portfolio", portfolioX, 50, { mult: "one" });
+  const asset = sig("Asset", assetX, assetY);
   const field = (name: string, targetId: string, mult: Mult): Field => ({
     id: uid(),
     ownerId: portfolio.id,
@@ -1085,7 +1169,6 @@ function rebalanceSkeleton() {
   const under = field("under", asset.id, "set");
   const over = field("over", asset.id, "set");
   const onTarget = field("onTarget", asset.id, "set");
-  const cash = field("cash", cashSig.id, "lone");
   const c = (
     kind: ConstraintKind,
     type: ConstraintType,
@@ -1112,12 +1195,12 @@ function rebalanceSkeleton() {
     fieldIds: fields.map((f) => f.id),
   });
   return {
-    sigs: [portfolio, asset, cashSig],
-    fields: [under, over, onTarget, cash],
+    portfolio,
+    asset,
+    field,
     under,
     over,
     onTarget,
-    cash,
     c,
     premise,
     // fact Partition: 3分類は重ならず、全資産を覆う
@@ -1127,6 +1210,24 @@ function rebalanceSkeleton() {
       c("fact", "disjoint", [over, onTarget], "Partition"),
       c("fact", "unionCovers", [under, over, onTarget], "Partition"),
     ],
+  };
+}
+
+/** v1/v2 skeleton: the shared base plus Cash and the cash field. */
+function rebalanceSkeleton() {
+  const base = rebalanceBase();
+  const cashSig = sig("Cash", 74, 74);
+  const cash = base.field("cash", cashSig.id, "lone");
+  return {
+    sigs: [base.portfolio, base.asset, cashSig],
+    fields: [base.under, base.over, base.onTarget, cash],
+    under: base.under,
+    over: base.over,
+    onTarget: base.onTarget,
+    cash,
+    c: base.c,
+    premise: base.premise,
+    partition: base.partition,
   };
 }
 
@@ -1201,7 +1302,58 @@ export function buildRebalanceV2Model(): Model {
   };
 }
 
+/**
+ * リバランス注文生成モデル v3: 時間方向の論点。
+ * 注文を出してから約定するまで保有（under/over/onTarget）は変わらないので、
+ * 保有の分類だけから注文を再生成すると、約定待ち（pendingBuy/pendingSell）
+ * の注文と同じものをもう一度出してしまう。
+ * assert NaiveNoDuplicate（分類だけを見る素朴な生成）には反例があり
+ * （最小形: 不足資産1件＋その約定待ち買い注文）、
+ * assert GuardedNoDuplicate（約定待ちを差し引く生成）では反例が消える。
+ * pred AwaitingFill は「不足資産に約定待ち買い注文がある」状態そのもの。
+ * helper pred（naiveBuy/guardedBuy 等）は assert の式に畳み込んである
+ * （v1/v2 と同じ扱いで、意味は等価）。
+ */
+export function buildRebalanceV3Model(): Model {
+  // Wider apart than v1/v2 so the five field labels fit between the nodes.
+  const base = rebalanceBase(50, 22, 80);
+  const pendingBuy = base.field("pendingBuy", base.asset.id, "set");
+  const pendingSell = base.field("pendingSell", base.asset.id, "set");
+  return {
+    sigs: [base.portfolio, base.asset],
+    fields: [base.under, base.over, base.onTarget, pendingBuy, pendingSell],
+    constraints: [
+      ...base.partition,
+      // 検査1: 素朴な生成（分類だけ）— 既に約定待ちの資産に再発注しないか
+      base.c("assert", "disjoint", [base.under, pendingBuy], "NaiveNoDuplicate"),
+      base.c("assert", "disjoint", [base.over, pendingSell], "NaiveNoDuplicate"),
+      // 検査2: 約定待ちを差し引く生成 — 差し引いた残りは約定待ちと重ならない
+      base.c(
+        "assert",
+        "subtractedDisjoint",
+        [base.under, pendingBuy],
+        "GuardedNoDuplicate",
+      ),
+      base.c(
+        "assert",
+        "subtractedDisjoint",
+        [base.over, pendingSell],
+        "GuardedNoDuplicate",
+      ),
+      // 実行例: 不足資産に約定待ち買い注文がある（約定待ちの）状態
+      base.c("pred", "intersects", [base.under, pendingBuy], "AwaitingFill"),
+    ],
+    scope: 4,
+  };
+}
+
 export const TEMPLATES: Template[] = [
+  {
+    name: "リバランス注文生成 v3",
+    description:
+      "時間方向の論点。約定待ち注文（pendingBuy/pendingSell）がある状態で保有の分類だけから注文を再生成すると二重発注になることを assert NaiveNoDuplicate の反例で示し、約定待ちを差し引く生成（GuardedNoDuplicate）では反例が消えることを検査。run AwaitingFill は不足資産に約定待ち買い注文がある状態を表示します",
+    build: buildRebalanceV3Model,
+  },
   {
     name: "リバランス注文生成 v2",
     description:
@@ -1352,6 +1504,8 @@ export const FIELD_NAME_SUGGESTIONS = [
   "over",
   "onTarget",
   "cash",
+  "pendingBuy",
+  "pendingSell",
 ];
 export const SIG_COLORS = [
   "#0f766e",

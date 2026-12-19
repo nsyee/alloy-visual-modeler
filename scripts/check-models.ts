@@ -8,6 +8,7 @@ import {
   TEMPLATES,
   buildRebalanceModel,
   buildRebalanceV2Model,
+  buildRebalanceV3Model,
   findInstance,
   type Model,
 } from "../client/src/alloy";
@@ -18,6 +19,8 @@ const EXPECTED: Record<string, boolean> = {
   BuysAlwaysFunded: true, // v1: underweight only, no overweight, no cash
   FundedIfClosed: false, // v2 premise A eliminates the counterexample
   FundedIfCashBuffer: false, // v2 premise B eliminates the counterexample
+  NaiveNoDuplicate: true, // v3: underweight asset with a pending buy duplicates
+  GuardedNoDuplicate: false, // v3: subtracting pending orders eliminates duplicates
 };
 
 let failures = 0;
@@ -62,6 +65,7 @@ function checkModel(label: string, model: Model) {
 const started = Date.now();
 checkModel("rebalance v1", buildRebalanceModel());
 checkModel("rebalance v2", buildRebalanceV2Model());
+checkModel("rebalance v3", buildRebalanceV3Model());
 for (const t of TEMPLATES) {
   if (t.name.startsWith("リバランス")) continue; // covered above
   checkModel(t.name, t.build());

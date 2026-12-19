@@ -16,7 +16,7 @@ allConstraintFieldIds,
 applicableConstraints,
 atomHomeSig,
 blankModel,
-buildRebalanceV2Model,
+buildRebalanceV3Model,
 constraintDescription,
 constraintShapeValid,
 findInstance,
@@ -52,6 +52,52 @@ function fieldLabel(model: Model, f: Field): string {
   const o = model.sigs.find((s) => s.id === f.ownerId);
   const t = model.sigs.find((s) => s.id === f.targetId);
   return `${o?.name ?? "?"}.${f.name} → ${t?.name ?? "?"}`;
+}
+
+/**
+ * Group assert formulas by name: `assert NaiveNoDuplicate { buy; sell }`
+ * is one claim checked once (a counterexample violates either formula).
+ * Unnamed asserts stay singletons.
+ */
+interface AssertGroup {
+  key: string;
+  name: string | null;
+  constraints: Constraint[];
+}
+
+function groupAsserts(constraints: Constraint[]): AssertGroup[] {
+  const groups: AssertGroup[] = [];
+  for (const c of constraints.filter((x) => x.kind === "assert")) {
+    const existing = c.name
+      ? groups.find((g) => g.name === c.name)
+      : undefined;
+    if (existing) existing.constraints.push(c);
+    else
+      groups.push({
+        key: c.name ?? c.id,
+        name: c.name ?? null,
+        constraints: [c],
+      });
+  }
+  return groups;
+}
+
+interface CheckResult {
+  group: AssertGroup;
+  counterexample: Instance | null;
+}
+
+function runChecks(model: Model, seed: number): CheckResult[] {
+  return groupAsserts(model.constraints).map((group) => ({
+    group,
+    counterexample: group.constraints[0]
+      ? findInstance(
+          model,
+          { counterexampleFor: group.constraints[0].id },
+          seed,
+        )
+      : null,
+  }));
 }
 
 // ---------------- Canvas ----------------
@@ -435,21 +481,16 @@ function InstanceGraph({
 
 export function App() {
   const queryClient = useQueryClient();
-  // Open on the rebalance v2 model with run Unfunded + both premise assert
-  // checks already executed, so the comparison (no counterexample under
-  // either premise; the v1 counterexample state itself) is visible
-  // immediately. The v1 model and other templates stay one tap away.
+  // Open on the rebalance v3 model with run AwaitingFill + both assert
+  // checks already executed, so the contrast (naive generation duplicates
+  // a pending order; subtracting pending orders removes the counterexample)
+  // is visible immediately. The v1/v2 models stay one tap away in templates.
   const [boot] = useState(() => {
-    const m = buildRebalanceV2Model();
+    const m = buildRebalanceV3Model();
     return {
       model: m,
       run: findInstance(m, "run", 1),
-      checks: m.constraints
-        .filter((c) => c.kind === "assert")
-        .map((c) => ({
-          constraint: c,
-          counterexample: findInstance(m, { counterexampleFor: c.id }, 1),
-        })),
+      checks: runChecks(m, 1),
     };
   });
   const [model, setModel] = useState<Model>(boot.model);
@@ -458,7 +499,7 @@ export function App() {
     () => null,
   );
   const [selectedFieldId, setSelectedFieldId] = useState<string | null>(null);
-  const [modelName, setModelName] = useState("リバランス注文生成 v2");
+  const [modelName, setModelName] = useState("リバランス注文生成 v3");
   const [savedId, setSavedId] = useState<number | null>(null);
   const [panel, setPanel] = useState<"none" | "library" | "templates">("none");
   const [seed, setSeed] = useState(1);
@@ -470,9 +511,9 @@ export function App() {
       ? { status: "sat", instance: boot.run }
       : { status: "unsat", instance: null },
   );
-  const [checkResults, setCheckResults] = useState<
-    { constraint: Constraint; counterexample: Instance | null }[] | null
-  >(boot.checks);
+  const [checkResults, setCheckResults] = useState<CheckResult[] | null>(
+    boot.checks,
+  );
   const [notice, setNotice] = useState<string | null>(null);
   const [newConstraintFieldId, setNewConstraintFieldId] = useState<string>("");
   const [newConstraintType, setNewConstraintType] =
@@ -641,7 +682,11 @@ export function App() {
         setNotice("相手のフィールドを1つ以上選んでください");
         return;
       }
-      fieldIds = [fieldId, ...(type === "disjoint" ? extras.slice(0, 1) : extras)];
+      const singlePartner =
+        type === "disjoint" ||
+        type === "intersects" ||
+        type === "subtractedDisjoint";
+      fieldIds = [fieldId, ...(singlePartner ? extras.slice(0, 1) : extras)];
     }
     const c: Constraint = {
       id: uid(),
@@ -691,11 +736,7 @@ export function App() {
   };
 
   const runCheck = () => {
-    const results = asserts.map((c) => ({
-      constraint: c,
-      counterexample: findInstance(model, { counterexampleFor: c.id }, seed),
-    }));
-    setCheckResults(results);
+    setCheckResults(runChecks(model, seed));
   };
 
   const copyCode = async () => {
@@ -738,6 +779,10 @@ export function App() {
             x.targetId === activeConstraintField.targetId),
       )
     : [];
+  const singlePartnerType =
+    activeConstraintType === "disjoint" ||
+    activeConstraintType === "intersects" ||
+    activeConstraintType === "subtractedDisjoint";
 
   return (
     <div className="min-h-screen bg-[var(--bg)] pb-24">
@@ -1168,10 +1213,7 @@ export function App() {
                   <div>
                     <p className="mb-1.5 text-xs font-medium text-[var(--dim)]">
                       相手のフィールド（タップで選択
-                      {activeConstraintType === "disjoint"
-                        ? "、1つ"
-                        : "、複数可"}
-                      ）
+                      {singlePartnerType ? "、1つ" : "、複数可"}）
                     </p>
                     <div
                       className="flex flex-wrap gap-1.5"
@@ -1191,7 +1233,7 @@ export function App() {
                                   ? newConstraintExtraIds.filter(
                                       (id) => id !== x.id,
                                     )
-                                  : activeConstraintType === "disjoint"
+                                  : singlePartnerType
                                     ? [x.id]
                                     : [...newConstraintExtraIds, x.id],
                               )
@@ -1368,7 +1410,7 @@ export function App() {
 
             {checkResults && (
               <div className="space-y-3">
-                {checkResults.map(({ constraint: c, counterexample }) => {
+                {checkResults.map(({ group, counterexample }) => {
                   const emptyFields = counterexample
                     ? model.fields.filter(
                         (f) =>
@@ -1383,11 +1425,14 @@ export function App() {
                     : [];
                   return (
                     <div
-                      key={c.id}
+                      key={group.key}
                       className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4"
                     >
                       <p className="text-sm font-medium text-[var(--text)]">
-                        check {c.name ?? "assert"}：{constraintDescription(model, c)}
+                        check {group.name ?? "assert"}：
+                        {group.constraints
+                          .map((c) => constraintDescription(model, c))
+                          .join("／")}
                       </p>
                       {counterexample ? (
                         <>
